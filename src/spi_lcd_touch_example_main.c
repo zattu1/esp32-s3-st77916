@@ -15,6 +15,8 @@
 #include "driver/spi_master.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "esp_sleep.h"
+#include "driver/rtc_io.h"
 #include "lvgl.h"
 
 
@@ -24,12 +26,12 @@
 // LCD pin mapping
 //
 // GND          GND
-// VCC          5v
+// VCC          5v or 3.3v
 // SCL          18
-// SDA (IO 0)   19
-// IO 1         23
-// IO 2         21
-// IO 3         22
+// SDA (IO 0)   9
+// IO 1         10
+// IO 2         11
+// IO 3         12
 // RST          4
 // CS           5
 // BL           17
@@ -65,6 +67,9 @@ static const char *TAG = "example";
 #define EXAMPLE_LCD_V_RES              360
 
 #define EXAMPLE_LVGL_TICK_PERIOD_MS    2
+
+#define EXAMPLE_BOOT_BUTTON_GPIO       GPIO_NUM_0
+#define EXAMPLE_DEEP_SLEEP_HOLD_MS     2000
 
 
 extern void example_lvgl_demo_ui(lv_disp_t *disp);
@@ -126,6 +131,11 @@ void app_main(void)
 {
     static lv_disp_draw_buf_t disp_buf; // contains internal graphic buffer(s) called draw buffer(s)
     static lv_disp_drv_t disp_drv;      // contains callback functions
+    int64_t boot_pressed_since_us = 0;
+    bool boot_sleep_pending = false;
+
+    gpio_deep_sleep_hold_dis();
+    gpio_hold_dis(EXAMPLE_PIN_NUM_BK_LIGHT);
 
     ESP_LOGI(TAG, "Turn off LCD backlight");
     gpio_config_t bk_gpio_config = {
@@ -133,6 +143,15 @@ void app_main(void)
         .pin_bit_mask = 1ULL << EXAMPLE_PIN_NUM_BK_LIGHT
     };
     ESP_ERROR_CHECK(gpio_config(&bk_gpio_config));
+
+    gpio_config_t boot_gpio_config = {
+        .mode = GPIO_MODE_INPUT,
+        .pin_bit_mask = 1ULL << EXAMPLE_BOOT_BUTTON_GPIO,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&boot_gpio_config));
 
     ESP_LOGI(TAG, "Initialize SPI bus");
     spi_bus_config_t buscfg = ST77916_PANEL_BUS_QSPI_CONFIG(EXAMPLE_PIN_NUM_LCD_PCLK,
@@ -216,6 +235,33 @@ void app_main(void)
     example_lvgl_demo_ui(disp);
 
     while (1) {
+        bool boot_pressed = gpio_get_level(EXAMPLE_BOOT_BUTTON_GPIO) == 0;
+        int64_t now_us = esp_timer_get_time();
+
+        if (boot_pressed) {
+            if (boot_pressed_since_us == 0) {
+                boot_pressed_since_us = now_us;
+            }
+            if (!boot_sleep_pending && (now_us - boot_pressed_since_us) >= (EXAMPLE_DEEP_SLEEP_HOLD_MS * 1000LL)) {
+                boot_sleep_pending = true;
+                ESP_LOGI(TAG, "BOOT button long-press detected; release to enter deep sleep");
+            }
+        } else {
+            boot_pressed_since_us = 0;
+            if (boot_sleep_pending) {
+                ESP_LOGI(TAG, "Entering deep sleep");
+                gpio_set_level(EXAMPLE_PIN_NUM_BK_LIGHT, EXAMPLE_LCD_BK_LIGHT_OFF_LEVEL);
+                gpio_hold_en(EXAMPLE_PIN_NUM_BK_LIGHT);
+                gpio_deep_sleep_hold_en();
+                ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_handle, false));
+                ESP_ERROR_CHECK(esp_lcd_panel_disp_sleep(panel_handle, true));
+                ESP_ERROR_CHECK(esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON));
+                rtc_gpio_pullup_en(EXAMPLE_BOOT_BUTTON_GPIO);
+                rtc_gpio_pulldown_dis(EXAMPLE_BOOT_BUTTON_GPIO);
+                ESP_ERROR_CHECK(esp_sleep_enable_ext0_wakeup(EXAMPLE_BOOT_BUTTON_GPIO, 0));
+                esp_deep_sleep_start();
+            }
+        }
         // raise the task priority of LVGL and/or reduce the handler period can improve the performance
         vTaskDelay(pdMS_TO_TICKS(10));
         // The task running lv_timer_handler should have lower priority than that running `lv_tick_inc`
